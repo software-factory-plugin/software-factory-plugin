@@ -67,7 +67,7 @@ const ISSUES_QUERY = `
     issues(filter: $filter, first: 25, after: $after, includeArchived: true) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        id identifier number title description priority estimate dueDate createdAt
+        id identifier number title description priority estimate dueDate createdAt trashed
         state { name type color }
         parent { id }
         cycle { id number name startsAt endsAt }
@@ -89,7 +89,8 @@ export async function fetchLinearIssues({ apiKey, team, project, fetchImpl = fet
     const data = await runLinearGraphQL({
       query: ISSUES_QUERY, variables: { filter, after }, apiKey, endpoint: LINEAR_GRAPHQL_ENDPOINT, fetchImpl,
     });
-    issues.push(...data.issues.nodes);
+    // includeArchived also returns deleted issues still in Linear's trash (30 days); skip them.
+    issues.push(...data.issues.nodes.filter((i) => !i.trashed));
     after = data.issues.pageInfo.hasNextPage ? data.issues.pageInfo.endCursor : null;
   } while (after);
   return issues;

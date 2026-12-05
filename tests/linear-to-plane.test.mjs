@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { applyPlan, buildPlan, markdownToHtml, planeClient } from "../scripts/linear-to-plane.mjs";
+import { applyPlan, buildPlan, fetchLinearIssues, markdownToHtml, planeClient } from "../scripts/linear-to-plane.mjs";
 
 const issue = (n, extra = {}) => ({
   id: `lin-${n}`, identifier: `SOF-${n}`, number: n, title: `Item ${n}`, description: "", priority: 2, estimate: null,
@@ -135,4 +135,13 @@ test("applyPlan: imports everything, and a second run creates no duplicates", as
   const again = await applyPlan(plan, plane);
   assert.equal(snapshot(), before);
   assert.ok(Object.values(again).every((m) => m.created === false));
+});
+
+test("fetchLinearIssues: skips issues in Linear's trash", async () => {
+  const fetchImpl = async () => new Response(JSON.stringify({ data: { issues: {
+    pageInfo: { hasNextPage: false, endCursor: null },
+    nodes: [issue(1, { trashed: true }), issue(5, { trashed: false })],
+  } } }), { status: 200, headers: { "content-type": "application/json" } });
+  const issues = await fetchLinearIssues({ apiKey: "k", team: "SOF", fetchImpl });
+  assert.deepEqual(issues.map((i) => i.identifier), ["SOF-5"]);
 });
