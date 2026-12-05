@@ -12,7 +12,7 @@ A lightweight, MIT-licensed, Directed Acyclic Graph (DAG) suite of agentic skill
 2. **Strict `<system_state>` Handoff:** Downstream skills ingest upstream `<system_state>` blocks as hard ground truth. When working in a workspace, each stage writes its artifact under `docs/factory/` and downstream skills check explicit prompt inputs, current conversation turns, and `docs/factory/` in order before triggering the Missing-Input Guard; if required upstream state is still missing, downstream skills pause rather than inventing requirements.
 3. **Universal Adversarial Reviewer (`sf-review`):** One parameterized Red Team skill audits any downstream Target artifact against one or more upstream Source artifacts, checking for constraint violations, scope creep, missing logic, and `<system_state>` validity/parity.
 
-> **Zero Always-On Rules/Hooks Overhead (Router-Only Metadata):** This plugin intentionally omits always-on rule files (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `rules/`), hooks, and bundled MCP servers. Only lightweight skill router frontmatter (`~1.0k–1.1k` estimated tokens across all 12 skills, well below the `1,500`-token CI budget) loads into the router until you activate a stage.
+> **Zero Always-On Rules/Hooks Overhead (Router-Only Metadata):** This plugin intentionally omits always-on rule files (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `rules/`), hooks, and bundled MCP servers. Only lightweight skill router frontmatter (`~1.2k` estimated tokens across all 13 skills, well below the `1,500`-token CI budget) loads into the router until you activate a stage.
 
 ## Pipeline DAG
 
@@ -58,6 +58,7 @@ flowchart LR
 | `sf-review` | `review` | 1+ upstream Source artifact(s) + 1 Target artifact | `source_phases`, `target_phase`, `verdict`, `critical_violations_count`, `scope_creep_warnings_count`, `blocking_issues` | `docs/factory/reviews/<source>-vs-<target>-review.md` |
 | `sf-tree` *(read-only)* | *(inspector)* | Workspace `docs/factory/` and/or Linear / `work-graph` v1 JSON | Dual-mode v1 JSON (Work Tech-Tree & Pipeline Stages), Mermaid DAG, ASCII tree, or live web UI | *(read-only; writes zero repo files)* |
 | `sf-telemetry` *(on-demand)* | *(calibration)* | Fibonacci estimate + optional Linear comments or agent JSONL transcript | Canonical v2 JSONL records (`schema_version: "2.0"`), Linear closing comments, calibration & blowup reports (`--json`/`--markdown`/`--ascii`) | Out-of-repo `~/.config/software-factory/telemetry/<slug>-<sha256-8>.jsonl` (`0o600`) |
+| `sf-lab` *(on-demand)* | *(dispatch)* | Project folder + task prompt, tagged with agent CLI (`claude`, `codex`, `agy`, `omp`), model and effort | Unattended agent sessions in Herdr tabs; tasks can queue follow-on tasks | Out-of-repo `~/.config/software-factory/lab/` queue (needs Python 3 + Herdr's `hc`) |
 
 ## Live Project & Tech-Tree View (`sf-tree`)
 
@@ -123,9 +124,9 @@ node skills/sf-mockery/scripts/cli.mjs export docs/factory/mockups
 
 ## Prompting Guide, Zero-Dep Architecture & Automated Tests
 
-- **Operator Prompting Guide:** See [`docs/PROMPTING_GUIDE.md`](docs/PROMPTING_GUIDE.md) for copy-paste starter prompts across all 12 skills, high-signal vs. anti-pattern prompt comparisons, recovery playbooks (Missing-Input Guard, `sf-review FAIL`, stale blast radius, 8-pt epic splits), and cross-harness tips (Antigravity, Claude Code, OpenAI Codex, Gemini CLI).
+- **Operator Prompting Guide:** See [`docs/PROMPTING_GUIDE.md`](docs/PROMPTING_GUIDE.md) for copy-paste starter prompts across all 13 skills, high-signal vs. anti-pattern prompt comparisons, recovery playbooks (Missing-Input Guard, `sf-review FAIL`, stale blast radius, 8-pt epic splits), and cross-harness tips (Antigravity, Claude Code, OpenAI Codex, Gemini CLI).
 - **Zero-Dependency `lib/` Architecture:** Shared Node.js 22+ stdlib primitives live under `lib/` (`lib/cli-utils.mjs`, `lib/fs-safe.mjs`, `lib/http-sse.mjs`) and power `sf-tree`, `sf-mockery`, and `sf-telemetry` with symlink/path-containment guards, localhost HTTP+SSE helpers, and zero external npm packages.
-- **Automated Evals & Unit Tests (`evals/run.mjs` & `tests/*.test.mjs`):** Deterministically audits all 12 skills, golden end-to-end PulseBoard `<system_state>` schemas + negative defect cases, Missing-Input Guard & `sf-review` coverage, and idle router token budgets, paired with `node --test` unit/security/regression suites (CI-enforced via `.github/workflows/ci.yml`):
+- **Automated Evals & Unit Tests (`evals/run.mjs` & `tests/*.test.mjs`):** Deterministically audits all 13 skills, golden end-to-end PulseBoard `<system_state>` schemas + negative defect cases, Missing-Input Guard & `sf-review` coverage, and idle router token budgets, paired with `node --test` unit/security/regression suites (CI-enforced via `.github/workflows/ci.yml`):
 
 ```bash
 # Run all 4 eval suites (skills, schemas, guards, tokens) offline with Node 22+
