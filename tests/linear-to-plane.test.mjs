@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { applyPlan, buildPlan, markdownToHtml, planeClient } from "../scripts/linear-to-plane.mjs";
+import { applyPlan, buildPlan, fetchLinearIssues, markdownToHtml, planeClient } from "../scripts/linear-to-plane.mjs";
 
 const issue = (n, extra = {}) => ({
   id: `lin-${n}`, identifier: `SOF-${n}`, number: n, title: `Item ${n}`, description: "", priority: 2, estimate: null,
@@ -25,8 +25,8 @@ const LINEAR = [
 
 // In-memory stand-in for the Plane Community Edition API routes the importer uses.
 function fakePlane() {
-  const db = { states: [{ id: "st-todo", name: "Todo", group: "unstarted" }], labels: [], estimate: null, points: [], cycles: [], modules: [],
-    items: [], relations: [], comments: [], links: [], cycleIssues: [], moduleIssues: [], projectPatch: null };
+  const db = { states: [{ id: "st-todo", name: "Todo", group: "unstarted" }], labels: [], cycles: [], modules: [],
+    items: [], relations: [], comments: [], links: [], cycleIssues: [], moduleIssues: [] };
   let seq = 0;
   const uid = (p) => `${p}-${++seq}`;
   const json = (status, data) => ({ ok: status < 400, status, headers: new Headers(), text: async () => JSON.stringify(data) });
@@ -42,18 +42,6 @@ function fakePlane() {
       const row = { id: uid(m[1]), ...b };
       db[m[1]].push(row);
       return json(201, row);
-    }
-    if (path === "/estimates/") {
-      if (method === "GET") return db.estimate ? json(200, db.estimate) : json(404, { error: "Estimate not found" });
-      db.estimate = { id: "est-1", ...b };
-      return json(201, db.estimate);
-    }
-    if (path === "/" && method === "PATCH") { db.projectPatch = b; return json(200, {}); }
-    if (path === "/estimates/est-1/estimate-points/") {
-      if (method === "GET") return json(200, db.points);
-      const rows = b.map((p) => ({ id: uid("pt"), ...p }));
-      db.points.push(...rows);
-      return json(201, rows);
     }
     if (path === "/work-items/" && method === "POST") {
       const dup = db.items.find((x) => x.external_id === b.external_id);
@@ -106,7 +94,7 @@ test("buildPlan: maps states, priorities, estimates and relations; drops 'simila
   assert.equal(plan.items[2].body.priority, "urgent");
   assert.deepEqual(two.relations, [{ type: "blocking", to: "lin-3" }]);
   assert.equal(two.parent, "lin-1");
-  assert.match(two.body.description_html, /Imported from Linear SOF-2, created 2026-11-20/);
+  assert.match(two.body.description_html, /Imported from Linear SOF-2, created 2026-11-20\. Estimate: 3 points\./);
   assert.match(two.comments[0].html, /<strong>Ada<\/strong> \(Linear, 2026-11-21\)/);
 });
 
@@ -117,12 +105,9 @@ test("applyPlan: imports everything, and a second run creates no duplicates", as
   const snapshot = () => JSON.stringify(db);
 
   assert.equal(db.items.length, 3);
-  assert.deepEqual(db.points.map((p) => p.value).sort(), ["3", "5"]);
-  assert.equal(db.projectPatch.estimate, "est-1");
   const id = (lin) => map[lin].plane_id;
   const two = db.items.find((i) => i.id === id("lin-2"));
   assert.equal(two.parent, id("lin-1"));
-  assert.equal(two.estimate_point, db.points.find((p) => p.value === "3").id);
   assert.equal(two.labels.length, 1);
   assert.equal(db.items.find((i) => i.id === id("lin-3")).state, db.states.find((s) => s.name === "Triage").id);
   assert.deepEqual(db.relations, [{ from: id("lin-2"), to: id("lin-3"), type: "blocking" }]);
@@ -135,4 +120,13 @@ test("applyPlan: imports everything, and a second run creates no duplicates", as
   const again = await applyPlan(plan, plane);
   assert.equal(snapshot(), before);
   assert.ok(Object.values(again).every((m) => m.created === false));
+});
+
+test("fetchLinearIssues: skips issues in Linear's trash", async () => {
+  const fetchImpl = async () => new Response(JSON.stringify({ data: { issues: {
+    pageInfo: { hasNextPage: false, endCursor: null },
+    nodes: [issue(1, { trashed: true }), issue(5, { trashed: false })],
+  } } }), { status: 200, headers: { "content-type": "application/json" } });
+  const issues = await fetchLinearIssues({ apiKey: "k", team: "SOF", fetchImpl });
+  assert.deepEqual(issues.map((i) => i.identifier), ["SOF-5"]);
 });

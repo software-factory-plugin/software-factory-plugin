@@ -6,6 +6,7 @@
 //   LINEAR_API_KEY=... PLANE_API_KEY=... node scripts/linear-to-plane.mjs --linear-team SOF \
 //     --plane-url https://plane.example.com --workspace my-ws --project <plane project uuid> --map ./sof-map.json
 import fs from "node:fs";
+import path from "node:path";
 import { parseArgs } from "node:util";
 import { assertNodeVersion, isDirectRun } from "../lib/cli-utils.mjs";
 import { LINEAR_GRAPHQL_ENDPOINT, runLinearGraphQL } from "../skills/sf-tree/scripts/linear-adapter.mjs";
@@ -67,7 +68,7 @@ const ISSUES_QUERY = `
     issues(filter: $filter, first: 25, after: $after, includeArchived: true) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        id identifier number title description priority estimate dueDate createdAt
+        id identifier number title description priority estimate dueDate createdAt trashed
         state { name type color }
         parent { id }
         cycle { id number name startsAt endsAt }
@@ -89,7 +90,8 @@ export async function fetchLinearIssues({ apiKey, team, project, fetchImpl = fet
     const data = await runLinearGraphQL({
       query: ISSUES_QUERY, variables: { filter, after }, apiKey, endpoint: LINEAR_GRAPHQL_ENDPOINT, fetchImpl,
     });
-    issues.push(...data.issues.nodes);
+    // includeArchived also returns deleted issues still in Linear's trash (30 days); skip them.
+    issues.push(...data.issues.nodes.filter((i) => !i.trashed));
     after = data.issues.pageInfo.hasNextPage ? data.issues.pageInfo.endCursor : null;
   } while (after);
   return issues;
@@ -115,7 +117,9 @@ export function buildPlan(issues) {
   const items = sorted.map((i) => {
     if (i.comments?.pageInfo?.hasNextPage) warnings.push(`${i.identifier}: more than 100 comments; only the first 100 are imported`);
     if (/uploads\.linear\.app/.test(i.description || "")) warnings.push(`${i.identifier}: description embeds files hosted by Linear; they stop loading once Linear access ends`);
-    const footer = `\n\n---\nImported from Linear ${i.identifier}, created ${i.createdAt.slice(0, 10)}.`;
+    // Plane's public API has no estimate routes (checked v1.3.1-v1.5.1), so the estimate goes in the footer.
+    const points = i.estimate == null ? "" : ` Estimate: ${i.estimate} points.`;
+    const footer = `\n\n---\nImported from Linear ${i.identifier}, created ${i.createdAt.slice(0, 10)}.${points}`;
     return {
       externalId: i.id,
       identifier: i.identifier,
@@ -211,30 +215,9 @@ async function ensureByExternalId(plane, path, wanted, toBody) {
   return existing;
 }
 
-async function ensureEstimatePoints(plane, values) {
-  if (!values.length) return new Map();
-  let { status, data: estimate } = await plane.call("GET", "/estimates/");
-  if (status === 404) {
-    ({ data: estimate } = await plane.call("POST", "/estimates/", { name: "Fibonacci", type: "points" }));
-    await plane.call("PATCH", "/", { estimate: estimate.id });
-  }
-  if (estimate.type !== "points") throw new Error(`Plane project already uses a "${estimate.type}" estimate; switch it to points or remove it first`);
-  const pointsPath = `/estimates/${estimate.id}/estimate-points/`;
-  const points = await plane.list(pointsPath);
-  const byValue = new Map(points.map((p) => [String(Number(p.value)), p.id]));
-  const missing = values.filter((v) => !byValue.has(v));
-  if (missing.length) {
-    const nextKey = Math.max(0, ...points.map((p) => p.key)) + 1;
-    const { data } = await plane.call("POST", pointsPath, missing.map((value, i) => ({ key: nextKey + i, value })));
-    for (const p of data) byValue.set(String(Number(p.value)), p.id);
-  }
-  return byValue;
-}
-
 export async function applyPlan(plan, plane, log = () => {}) {
   const states = await ensureByName(plane, "/states/", plan.states, (s) => ({ name: s.name, color: s.color || "#858585", group: s.group }));
   const labels = await ensureByName(plane, "/labels/", plan.labels, (l) => ({ name: l.name, color: l.color || "#858585" }));
-  const points = await ensureEstimatePoints(plane, plan.estimates);
   const cycles = await ensureByExternalId(plane, "/cycles/", plan.cycles, (c) => ({ name: c.name, start_date: c.start, end_date: c.end, project_id: plane.project }));
   const modules = await ensureByExternalId(plane, "/modules/", plan.modules, (m) => ({ name: m.name }));
 
@@ -244,7 +227,6 @@ export async function applyPlan(plan, plane, log = () => {}) {
       ...item.body,
       state: states.get(item.state?.toLowerCase()) || undefined,
       labels: item.labels.map((n) => labels.get(n.toLowerCase())),
-      estimate_point: item.estimate ? points.get(String(Number(item.estimate))) : undefined,
     };
     const res = await plane.call("POST", "/work-items/", body);
     const { status, data } = res;
@@ -274,6 +256,7 @@ export async function applyPlan(plan, plane, log = () => {}) {
       const have = new Set((await plane.list(`/work-items/${id}/links/`)).map((l) => l.url));
       for (const l of item.links.filter((l) => !have.has(l.url))) await plane.call("POST", `/work-items/${id}/links/`, l);
     }
+    log(`linked  ${item.identifier}`);
   }
   for (const [cycle, issues] of byCycle) await plane.call("POST", `/cycles/${cycles.get(cycle)}/cycle-issues/`, { issues });
   for (const [mod, issues] of byModule) await plane.call("POST", `/modules/${modules.get(mod)}/module-issues/`, { issues });
@@ -313,6 +296,7 @@ async function main() {
   }
   const plane = planeClient({ baseUrl: a["plane-url"], apiKey: process.env.PLANE_API_KEY, workspace: a.workspace, project: a.project });
   const map = await applyPlan(plan, plane, console.log);
+  fs.mkdirSync(path.dirname(a.map), { recursive: true });
   fs.writeFileSync(a.map, JSON.stringify(map, null, 2));
   console.log(`done; Linear → Plane id map written to ${a.map}`);
 }
