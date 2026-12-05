@@ -367,7 +367,7 @@ function redactSecret(message, secret) {
   return text.split(secret).join("[REDACTED]");
 }
 
-async function runLinearGraphQL({
+export async function runLinearGraphQL({
   query,
   variables,
   apiKey,
