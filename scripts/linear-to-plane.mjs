@@ -255,6 +255,7 @@ export async function applyPlan(plan, plane, log = () => {}) {
       const have = new Set((await plane.list(`/work-items/${id}/links/`)).map((l) => l.url));
       for (const l of item.links.filter((l) => !have.has(l.url))) await plane.call("POST", `/work-items/${id}/links/`, l);
     }
+    log(`linked   ${item.identifier}`);
   }
   for (const [cycle, issues] of byCycle) await plane.call("POST", `/cycles/${cycles.get(cycle)}/cycle-issues/`, { issues });
   for (const [mod, issues] of byModule) await plane.call("POST", `/modules/${modules.get(mod)}/module-issues/`, { issues });
