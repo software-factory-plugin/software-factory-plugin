@@ -116,7 +116,9 @@ export function buildPlan(issues) {
   const items = sorted.map((i) => {
     if (i.comments?.pageInfo?.hasNextPage) warnings.push(`${i.identifier}: more than 100 comments; only the first 100 are imported`);
     if (/uploads\.linear\.app/.test(i.description || "")) warnings.push(`${i.identifier}: description embeds files hosted by Linear; they stop loading once Linear access ends`);
-    const footer = `\n\n---\nImported from Linear ${i.identifier}, created ${i.createdAt.slice(0, 10)}.`;
+    // Plane's public API has no estimate routes (checked v1.3.1-v1.5.1), so the estimate goes in the footer.
+    const points = i.estimate == null ? "" : ` Estimate: ${i.estimate} points.`;
+    const footer = `\n\n---\nImported from Linear ${i.identifier}, created ${i.createdAt.slice(0, 10)}.${points}`;
     return {
       externalId: i.id,
       identifier: i.identifier,
@@ -212,30 +214,9 @@ async function ensureByExternalId(plane, path, wanted, toBody) {
   return existing;
 }
 
-async function ensureEstimatePoints(plane, values) {
-  if (!values.length) return new Map();
-  let { status, data: estimate } = await plane.call("GET", "/estimates/");
-  if (status === 404) {
-    ({ data: estimate } = await plane.call("POST", "/estimates/", { name: "Fibonacci", type: "points" }));
-    await plane.call("PATCH", "/", { estimate: estimate.id });
-  }
-  if (estimate.type !== "points") throw new Error(`Plane project already uses a "${estimate.type}" estimate; switch it to points or remove it first`);
-  const pointsPath = `/estimates/${estimate.id}/estimate-points/`;
-  const points = await plane.list(pointsPath);
-  const byValue = new Map(points.map((p) => [String(Number(p.value)), p.id]));
-  const missing = values.filter((v) => !byValue.has(v));
-  if (missing.length) {
-    const nextKey = Math.max(0, ...points.map((p) => p.key)) + 1;
-    const { data } = await plane.call("POST", pointsPath, missing.map((value, i) => ({ key: nextKey + i, value })));
-    for (const p of data) byValue.set(String(Number(p.value)), p.id);
-  }
-  return byValue;
-}
-
 export async function applyPlan(plan, plane, log = () => {}) {
   const states = await ensureByName(plane, "/states/", plan.states, (s) => ({ name: s.name, color: s.color || "#858585", group: s.group }));
   const labels = await ensureByName(plane, "/labels/", plan.labels, (l) => ({ name: l.name, color: l.color || "#858585" }));
-  const points = await ensureEstimatePoints(plane, plan.estimates);
   const cycles = await ensureByExternalId(plane, "/cycles/", plan.cycles, (c) => ({ name: c.name, start_date: c.start, end_date: c.end, project_id: plane.project }));
   const modules = await ensureByExternalId(plane, "/modules/", plan.modules, (m) => ({ name: m.name }));
 
@@ -245,7 +226,6 @@ export async function applyPlan(plan, plane, log = () => {}) {
       ...item.body,
       state: states.get(item.state?.toLowerCase()) || undefined,
       labels: item.labels.map((n) => labels.get(n.toLowerCase())),
-      estimate_point: item.estimate ? points.get(String(Number(item.estimate))) : undefined,
     };
     const res = await plane.call("POST", "/work-items/", body);
     const { status, data } = res;
