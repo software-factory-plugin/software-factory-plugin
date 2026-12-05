@@ -6,6 +6,7 @@
 //   LINEAR_API_KEY=... PLANE_API_KEY=... node scripts/linear-to-plane.mjs --linear-team SOF \
 //     --plane-url https://plane.example.com --workspace my-ws --project <plane project uuid> --map ./sof-map.json
 import fs from "node:fs";
+import path from "node:path";
 import { parseArgs } from "node:util";
 import { assertNodeVersion, isDirectRun } from "../lib/cli-utils.mjs";
 import { LINEAR_GRAPHQL_ENDPOINT, runLinearGraphQL } from "../skills/sf-tree/scripts/linear-adapter.mjs";
@@ -295,6 +296,7 @@ async function main() {
   }
   const plane = planeClient({ baseUrl: a["plane-url"], apiKey: process.env.PLANE_API_KEY, workspace: a.workspace, project: a.project });
   const map = await applyPlan(plan, plane, console.log);
+  fs.mkdirSync(path.dirname(a.map), { recursive: true });
   fs.writeFileSync(a.map, JSON.stringify(map, null, 2));
   console.log(`done; Linear → Plane id map written to ${a.map}`);
 }
