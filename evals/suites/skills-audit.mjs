@@ -14,6 +14,7 @@ const EXPECTED_SKILLS = [
   "sf-review",
   "sf-tree",
   "sf-telemetry",
+  "sf-lab",
 ];
 
 const FORBIDDEN_IDLE_PATHS = [

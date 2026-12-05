@@ -39,6 +39,7 @@ const ALL_SKILLS = [
   ...PIPELINE_SKILLS_WITH_STATE,
   "sf-tree",
   "sf-telemetry",
+  "sf-lab",
 ];
 
 /**
@@ -163,7 +164,7 @@ export function runGuardsReviewEval(repoRoot) {
     "Enforces Zero Idle Token Overhead & 8-Point Epic Split Gate"
   );
 
-  // Prompt Quality Gate contract across all 12 skills
+  // Prompt Quality Gate contract across all skills
   for (const skill of ALL_SKILLS) {
     const content = fs.readFileSync(
       path.join(repoRoot, "skills", skill, "SKILL.md"),

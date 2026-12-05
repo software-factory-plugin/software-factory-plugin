@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""lab: a task queue that runs agent sessions in Herdr. Behavior: ../docs/SPEC.md."""
+import argparse, hashlib, json, os, random, re, shutil, string, subprocess, sys, time
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+# shortcut: sessions get this versioned path for `lab finish`; a plugin update mid-session leaves
+# them "stopped without finishing" (needs-input). Upgrade: point prompts at a stable launcher.
+LAB = os.path.join(ROOT, "lab")
+# Queue state lives outside the plugin: the plugin folder is replaced on every update.
+DATA = os.environ.get("LAB_HOME") or os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "software-factory", "lab")
+QUEUE = os.path.join(DATA, "queue")
+STATES = ["pending", "needs-init", "running", "needs-input", "done", "failed"]
+FINISHED = os.path.join(DATA, "state", "finished")
+INITIALIZED = os.path.join(DATA, "state", "initialized.json")
+HOOK = os.path.join(ROOT, "codex-status-hook.sh")
+CLIS = ["claude", "codex", "agy", "omp"]
+EFFORTS = ["low", "medium", "high", "xhigh", "max"]
+STUCK_AFTER = 60  # seconds with no status before a new session counts as stuck
+SUFFIX = (
+    "When your task is fully complete, run `{lab} finish` as your very last action. "
+    "If you need a decision or information from me, ask with your ask-the-user tool and wait for the answer. "
+    "If you cannot complete the task, stop and say why, and do not run finish."
+)
+
+
+def tool(name):
+    return shutil.which(name) or os.path.expanduser(f"~/.local/bin/{name}")
+
+
+def run(args):
+    p = subprocess.run(args, capture_output=True, text=True)
+    return p.returncode, p.stdout, p.stderr
+
+
+def run_json(args):
+    """Herdr tools print JSON, including for errors; an "error" key means it failed."""
+    rc, out, err = run(args)
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return None, (err or out).strip()[-300:] or f"exit {rc}"
+    if isinstance(data, dict) and data.get("error"):
+        e = data["error"]
+        return None, e.get("message", str(e)) if isinstance(e, dict) else str(e)
+    return data, None
+
+
+def hc(*args):
+    return run_json([tool("hc"), *args])
+
+
+# ---------- task files ----------
+
+def now():
+    return time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def short(task_id):
+    return task_id.rsplit("-", 1)[-1] if task_id else ""
+
+
+def write_json(path, data):
+    tmp = os.path.join(os.path.dirname(path), "." + os.path.basename(path) + ".tmp")
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+    os.rename(tmp, path)  # atomic: readers never see a half-written file
+
+
+def task_path(state, task_id):
+    return os.path.join(QUEUE, state, task_id + ".json")
+
+
+def tasks(*states):
+    out = []
+    for state in states or STATES:
+        d = os.path.join(QUEUE, state)
+        for name in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+            if name.endswith(".json") and not name.startswith("."):
+                try:
+                    with open(os.path.join(d, name)) as f:
+                        out.append((state, json.load(f)))
+                except (ValueError, OSError):
+                    pass  # being written or moved right now; next pass picks it up
+    return out
+
+
+def move(task, old, new, note=None, log=True):
+    task["note"] = note
+    task.setdefault("history", []).append([now(), new])
+    write_json(task_path(old, task["id"]), task)
+    os.rename(task_path(old, task["id"]), task_path(new, task["id"]))
+    if log:
+        extra = f'  "{note}"' if note else ""
+        print(f'{time.strftime("%H:%M:%S")} {task["id"]}  {old} -> {new}{extra}', flush=True)
+
+
+# ---------- launching ----------
+
+def argv_for(task, with_prompt=True):
+    """The command for one session. The prompt is appended as the last argument."""
+    cli, model, effort = task["cli"], task.get("model"), task.get("effort")
+    unrestricted = task.get("mode") == "unrestricted"
+    a = ["env", f'LAB_TASK_ID={task["id"]}'] if with_prompt else []
+    if cli == "claude":
+        a += ["claude"] + (["--model", model] if model else []) + (["--effort", effort] if effort else [])
+        a += ["--permission-mode", "bypassPermissions"] if unrestricted else []
+    elif cli == "codex":
+        a += ["codex", "--no-daemon"] + (["-m", model] if model else [])
+        a += ["-c", f'model_reasoning_effort="{effort}"'] if effort else []
+        # Codex stays "working" while a question is open; this hook reports it (FINDINGS H4.7).
+        for event, phase in (("PreToolUse", "pre"), ("PostToolUse", "post")):
+            a += ["-c", f'hooks.{event}=[{{hooks=[{{type="command",command="{HOOK} {phase}"}}]}}]']
+        a += ["--dangerously-bypass-approvals-and-sandbox"] if unrestricted else []
+    elif cli == "agy":
+        a += ["agy", "--settings", json.dumps({"trustedWorkspaces": [task["project_dir"]]})]
+        a += (["--model", model] if model else []) + (["--effort", effort] if effort else [])
+        a += ["--dangerously-skip-permissions"] if unrestricted else []
+        a += ["-i"] if with_prompt else []  # -i must be last so the prompt lands after it
+    elif cli == "omp":
+        a += ["omp"] + (["--model", model] if model else []) + (["--thinking", effort] if effort else [])
+        a += ["--auto-approve"] if unrestricted else []
+    return a
+
+
+def slug(text, tail):
+    """A terminal name hc accepts (a-z 0-9 - _, at most 32) and Herdr shows in its "needs you" toast."""
+    base = re.sub(r"[^a-z0-9_]+", "-", text.lower()).strip("-")[: 31 - len(tail)] or "task"
+    return f"{base}-{tail}"
+
+
+def space_for(folder):
+    return "lab-" + hashlib.md5(folder.encode()).hexdigest()[:8]  # one Herdr space per project folder
+
+
+def start(name, folder, tab, labels, argv):
+    """Start a terminal with hc alone, tagged so the Herdr app shows it (FINDINGS P4.16).
+    --no-parent: sessions must outlive the daemon even when the daemon itself runs in an hc terminal."""
+    args = ["run", "--bg", "--no-parent", "--name", name, "--cwd", folder,
+            "--label", f"herdr.space={space_for(folder)}", "--label", f"herdr.tab={tab}"]
+    for label in labels:
+        args += ["--label", label]
+    res, err = hc(*args, "--", *argv)
+    return (res or {}).get("address"), err
+
+
+def launch(task):
+    prompt = task["prompt"] + "\n\n" + SUFFIX.format(lab=LAB)
+    # The task ID is a label from the first moment: that is how a restarted daemon finds the session.
+    task["terminal"], err = start(slug(task["name"], short(task["id"])), task["project_dir"],
+                                  f'lab-{task["id"]}', [f'lab.task={task["id"]}'], argv_for(task) + [prompt])
+    return err
+
+
+def end_terminal(term):
+    hc("kill", term)
+    for _ in range(5):  # drop the finished record; the terminal takes a moment to end
+        if not hc("rm", term)[1]:
+            break
+        time.sleep(0.4)
+
+
+def close_session(task, state):
+    if not task.get("terminal"):
+        return
+    rc, screen, _ = run([tool("hc"), "read", task["terminal"], "--lines", "200"])
+    if rc == 0 and screen.strip():
+        with open(os.path.join(QUEUE, state, task["id"] + ".txt"), "w") as f:
+            f.write(screen)
+    end_terminal(task["terminal"])
+
+
+# ---------- initialized folders ----------
+
+def repo_root(folder):
+    """Trust is kept per repository; worktrees share the main checkout's (FINDINGS H6.2)."""
+    try:
+        rc, out, _ = run(["git", "-C", folder, "rev-parse", "--path-format=absolute", "--git-common-dir"])
+    except OSError:  # no git on this machine
+        rc, out = 1, ""
+    out = out.strip()
+    return os.path.dirname(out) if rc == 0 and out.endswith("/.git") else folder
+
+
+def load_initialized():
+    try:
+        with open(INITIALIZED) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def is_initialized(task, inited):
+    if task["cli"] in ("agy", "omp"):
+        return True  # agy gets a trust flag on every launch, omp never asks (FINDINGS H3)
+    return task.get("mode", "safe") in inited.get(repo_root(task["project_dir"]), [])
+
+
+def release_needs_init():
+    inited = load_initialized()
+    for _, task in tasks("needs-init"):
+        if is_initialized(task, inited):
+            move(task, "needs-init", "pending")
+
+
+# ---------- the decision rule ----------
+
+def decide(info, finished, seen_working, age, cli="claude"):
+    """Where a launched task belongs, from what Herdr reports. Returns (state, note)."""
+    if info is None or info.get("state") == "finished":
+        return ("done", None) if finished else ("failed", "session ended before the agent finished")
+    status = info.get("status") or {}
+    st = status.get("state")
+    if st == "working":
+        return "running", None
+    if st == "blocked":
+        msg = (status.get("msg") or "").removeprefix("answer: ")  # Claude Code prefixes its question this way
+        return "needs-input", msg or ("Codex is waiting on a question" if cli == "codex" else "waiting on you")
+    if st == "error":
+        return "needs-input", status.get("msg") or "the agent reported an error"
+    if st == "done" or (st == "idle" and (seen_working or age > STUCK_AFTER)):
+        # Herdr cannot tell finished from confused; only `lab finish` can (FINDINGS H1.2).
+        return ("done", None) if finished else ("needs-input", "stopped without finishing")
+    if st is None and age > STUCK_AFTER:
+        return "needs-input", "no status: probably a start-up screen, open it"
+    return "running", None  # still starting up
+
+
+# ---------- commands ----------
+
+def cmd_enqueue(a):
+    if not os.path.isabs(a.dir):
+        sys.exit("--dir must be an absolute path")
+    task_id = time.strftime("%Y%m%d-%H%M%S") + "-" + "".join(random.choices(string.ascii_lowercase + string.digits, k=3))
+    task = {
+        "id": task_id, "project_dir": a.dir, "prompt": a.prompt,
+        "name": a.name or " ".join(a.prompt.split()[:4]), "cli": a.cli,
+        "mode": a.mode, "model": a.model, "effort": a.effort,
+        "parent": os.environ.get("LAB_TASK_ID"),  # set by the daemon inside every session it starts
+        "history": [[now(), "pending"]],
+    }
+    write_json(task_path("pending", task_id), task)
+    print(f'queued {task_id}  "{task["name"]}"  {a.cli}  {a.mode}')
+
+
+def cmd_finish(a):
+    task_id = os.environ.get("LAB_TASK_ID")
+    if not task_id:
+        sys.exit("lab finish only works inside a session the lab daemon started")
+    open(os.path.join(FINISHED, task_id), "w").close()
+    print(f"finished {task_id}")
+
+
+def cmd_status(a):
+    rows = [("ID", "NAME", "CLI", "STATE", "AGE", "FROM", "NOTE")]
+    for state, t in sorted(tasks(), key=lambda st: st[1]["id"]):
+        started = time.mktime(time.strptime(t["history"][0][0], "%Y-%m-%dT%H:%M:%S"))
+        mins = int((time.time() - started) / 60)
+        age = f"{mins}m" if mins < 120 else f"{mins // 60}h"
+        note = t.get("note") or (f'run: {LAB} init --dir {t["project_dir"]}' if state == "needs-init" else "")
+        rows.append((t["id"], t["name"][:28], t["cli"], state, age, short(t.get("parent")), note))
+    widths = [max(len(r[i]) for r in rows) for i in range(6)]
+    for r in rows:
+        print("  ".join(c.ljust(w) for c, w in zip(r, widths)) + "  " + r[6])
+
+
+def cmd_init(a):
+    mode, tag = a.mode, space_for(a.dir)[4:8]
+    probe = {"id": "init", "project_dir": a.dir, "mode": mode}
+    terms = {}
+    for cli in ("claude", "codex"):
+        terms[cli], err = start(f"init-{cli}-{tag}", a.dir, f"lab-init-{tag}-{cli}", [], argv_for(dict(probe, cli=cli), False))
+        if err:
+            sys.exit(f"could not start {cli}: {err}")
+
+    def waiting():
+        out = []
+        for cli, term in terms.items():
+            info, _ = hc("get", term)
+            if ((info or {}).get("status") or {}).get("state") != "idle":
+                out.append(cli)
+        return out
+
+    deadline = time.time() + 20  # nothing to confirm? then both reach their prompt by themselves
+    while waiting() and time.time() < deadline:
+        time.sleep(2)
+    if waiting():
+        print(f"In Herdr, two new tabs opened for {a.dir}:")
+        print(f'  init-claude-{tag}: accept "trust this folder".' + (" Also accept the bypass warning." if mode == "unrestricted" else ""))
+        print(f'  init-codex-{tag}:  accept "trust this folder". Review and trust the 2 hooks.')
+        print("Waiting until both show an empty prompt (ctrl-c to give up)...", flush=True)
+    while waiting():  # no Enter needed: an accepted screen shows up as the CLI going idle
+        time.sleep(2)
+    for term in terms.values():
+        end_terminal(term)
+    inited = load_initialized()
+    key = repo_root(a.dir)
+    inited[key] = sorted(set(inited.get(key, []) + [mode]))
+    write_json(INITIALIZED, inited)
+    release_needs_init()
+    print(f"initialized {key} for {mode} mode")
+
+
+def cmd_daemon(a):
+    print(f"lab daemon watching {QUEUE} (ctrl-c to stop; sessions keep running)", flush=True)
+    while True:
+        release_needs_init()
+        inited = load_initialized()
+        for _, task in tasks("pending"):
+            if not is_initialized(task, inited):
+                move(task, "pending", "needs-init")
+                continue
+            if not os.path.isdir(task["project_dir"]):
+                move(task, "pending", "failed", "project folder does not exist")  # hc's own error for this is cryptic
+                continue
+            task["launched_at"] = time.time()
+            move(task, "pending", "running", log=False)  # claim first, so a crash cannot launch it twice
+            err = launch(task)
+            if err:
+                move(task, "running", "failed", f"launch failed: {err}")
+                continue
+            write_json(task_path("running", task["id"]), task)
+            parent = f'  from {short(task["parent"])}' if task.get("parent") else ""
+            print(f'{time.strftime("%H:%M:%S")} {task["id"]}  pending -> running  {task["cli"]}  {task["name"]}{parent}', flush=True)
+        for state, task in tasks("running", "needs-input"):
+            if not task.get("terminal"):
+                # Claimed but never recorded: the daemon died mid-launch. Adopt it if Herdr has it.
+                found, _ = hc("ls", "--all", "--label", f'lab.task={task["id"]}')
+                terms = (found or {}).get("terminals") or []
+                if not terms:
+                    move(task, state, "failed", "launch state unknown after restart")
+                    continue
+                task["terminal"] = terms[0]["address"]
+            info, _ = hc("get", task["terminal"])
+            if ((info or {}).get("status") or {}).get("state") == "working" and not task.get("seen_working"):
+                task["seen_working"] = True
+                write_json(task_path(state, task["id"]), task)
+            finished = os.path.exists(os.path.join(FINISHED, task["id"]))
+            age = time.time() - task.get("launched_at", 0)
+            new, note = decide(info, finished, task.get("seen_working"), age, task["cli"])
+            if new == state and note == task.get("note"):
+                continue
+            move(task, state, new, note)
+            if new == "done":  # needs-input raises no alert here: Herdr shows its own, named after the task
+                close_session(task, "done")
+        time.sleep(2)
+
+
+def cmd_selftest(a):
+    live = lambda **s: {"state": "live", "status": s or None}
+    cases = [  # (info, finished, seen_working, age) -> state
+        ((live(state="working"), False, False, 5), "running"),
+        ((live(state="blocked", msg="Red or blue?"), False, True, 30), "needs-input"),
+        ((live(state="done"), True, True, 30), "done"),
+        ((live(state="done"), False, True, 30), "needs-input"),   # stopped without finishing
+        ((live(state="idle"), False, False, 5), "running"),       # just started, at its prompt
+        ((live(state="idle"), True, True, 30), "done"),
+        ((live(), False, False, 5), "running"),
+        ((live(), False, False, 90), "needs-input"),              # invisible start-up screen
+        ((None, False, True, 30), "failed"),
+        (({"state": "finished"}, True, True, 30), "done"),
+    ]
+    for args, want in cases:
+        got = decide(*args)[0]
+        assert got == want, f"decide{args} gave {got}, want {want}"
+    assert decide(live(state="blocked"), False, True, 9, "codex")[1] == "Codex is waiting on a question"
+    t = {"id": "x", "project_dir": "/p", "cli": "agy", "mode": "unrestricted", "model": None, "effort": "medium"}
+    assert argv_for(t)[-1] == "-i" and "--dangerously-skip-permissions" in argv_for(t)
+    assert argv_for(dict(t, cli="omp"))[-3:] == ["--thinking", "medium", "--auto-approve"]
+    assert 'model_reasoning_effort="medium"' in argv_for(dict(t, cli="codex", mode="safe"))
+    assert "bypassPermissions" not in argv_for(dict(t, cli="claude", mode="safe"))
+    assert short("20261128-091502-k3f") == "k3f"
+    assert slug("Indiana capital!", "k3f") == "indiana-capital-k3f"
+    name = slug("A very long task name that goes on and on and on", "k3f")
+    assert len(name) <= 32 and re.fullmatch(r"[a-z0-9_-]+", name), name
+    assert space_for("/p") == space_for("/p") != space_for("/q")
+    print("ok")
+
+
+def main():
+    for d in [os.path.join(QUEUE, s) for s in STATES] + [FINISHED]:
+        os.makedirs(d, exist_ok=True)
+    p = argparse.ArgumentParser(prog="lab", description="Queue tasks and run them as agent sessions in Herdr.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    e = sub.add_parser("enqueue", help="add a task")
+    e.add_argument("--dir", required=True)
+    e.add_argument("--prompt", required=True)
+    e.add_argument("--cli", choices=CLIS, default="claude")
+    e.add_argument("--name")
+    e.add_argument("--model")
+    e.add_argument("--effort", choices=EFFORTS)
+    e.add_argument("--mode", choices=["safe", "unrestricted"], default="safe")
+    i = sub.add_parser("init", help="one-time setup for a project folder")
+    i.add_argument("--dir", required=True)
+    i.add_argument("--mode", choices=["safe", "unrestricted"], default="safe")
+    for name in ("finish", "daemon", "status", "selftest"):
+        sub.add_parser(name)
+    a = p.parse_args()
+    try:
+        globals()["cmd_" + a.cmd](a)
+    except KeyboardInterrupt:
+        print()
+
+
+if __name__ == "__main__":
+    main()
